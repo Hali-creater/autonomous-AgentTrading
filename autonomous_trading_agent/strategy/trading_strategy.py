@@ -104,7 +104,7 @@ class CombinedStrategy(BaseTradingStrategy):
         """
         logging.info('Performing TPR analysis...')
         if 'volume' in data.columns:
-            data['TPR_Volume_SMA'] = ta.volume.sma_indicator(data['volume'], window=self.tpr_volume_period)
+            data['TPR_Volume_SMA'] = ta.trend.sma_indicator(data['volume'], window=self.tpr_volume_period)
         else:
              data['TPR_Volume_SMA'] = np.nan # Handle case where volume is missing
              logging.warning('Volume column not found for TPR analysis.')

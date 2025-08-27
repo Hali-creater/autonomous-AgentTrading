@@ -21,7 +21,7 @@ if 'agent_status' not in st.session_state:
 if 'logs' not in st.session_state:
     st.session_state.logs = []
 if 'positions' not in st.session_state:
-    st.session_state.positions = pd.DataFrame(columns=['Symbol', 'Quantity', 'Side', 'Entry Price', 'Current Price', 'Unrealized P/L'])
+    st.session_state.positions = pd.DataFrame(columns=['Symbol', 'Quantity', 'Side', 'Entry Price', 'Current Price', 'Unrealized P/L', 'Stop Loss', 'Take Profit', 'Entry Time'])
 if 'account_balance' not in st.session_state:
     st.session_state.account_balance = 10000.0 # Default
 
@@ -65,11 +65,11 @@ class TradingAgent:
                 add_log(f"--- Processing symbol: {symbol} ---")
                 try:
                     # 1. Fetch Data
-                    # For this example, we fetch the last 100 days of daily data
+                    # For scalping, we fetch recent 1-minute data
                     end_date = datetime.now()
-                    start_date = end_date - timedelta(days=200)
+                    start_date = end_date - timedelta(days=3) # Fetch last 3 days of 1-minute data
                     # Note: Alpaca requires dates in ISO 8601 format
-                    historical_data = self.broker.fetch_historical_data(symbol, '1D', start_date.isoformat(), end_date.isoformat())
+                    historical_data = self.broker.fetch_historical_data(symbol, '1Min', start_date.isoformat(), end_date.isoformat())
 
                     if historical_data.empty:
                         add_log(f"Could not fetch historical data for {symbol}.")
@@ -95,16 +95,40 @@ class TradingAgent:
                         stop_loss_price = entry_price * 0.98 if signal == 'BUY' else entry_price * 1.02
 
                         position_size = self.risk_manager.calculate_position_size(entry_price, stop_loss_price)
+                        take_profit_price = self.risk_manager.determine_take_profit(entry_price, stop_loss_price, self.config['risk_reward_ratio'])
 
                         if position_size > 0:
-                            add_log(f"Executing {signal} for {position_size:.2f} shares of {symbol} at {entry_price:.2f}")
+                            add_log(f"Executing {signal} for {position_size:.2f} shares of {symbol} at {entry_price:.2f}, SL: {stop_loss_price:.2f}, TP: {take_profit_price:.2f}")
                             # In a real app, you'd call self.broker.place_order(...)
                             # For this simulation, we'll just log it and add to positions
-                            new_position = pd.DataFrame([{'Symbol': symbol, 'Quantity': position_size, 'Side': signal, 'Entry Price': entry_price, 'Current Price': entry_price, 'Unrealized P/L': 0.0}])
+                            new_position = pd.DataFrame([{
+                                'Symbol': symbol,
+                                'Quantity': position_size,
+                                'Side': signal,
+                                'Entry Price': entry_price,
+                                'Current Price': entry_price,
+                                'Unrealized P/L': 0.0,
+                                'Stop Loss': stop_loss_price,
+                                'Take Profit': take_profit_price,
+                                'Entry Time': datetime.now()
+                            }])
                             st.session_state.positions = pd.concat([st.session_state.positions, new_position], ignore_index=True)
 
                 except Exception as e:
                     add_log(f"An error occurred while processing {symbol}: {e}")
+
+            # --- Time-based Exit Logic ---
+            if not st.session_state.positions.empty:
+                positions_to_close = []
+                for index, position in st.session_state.positions.iterrows():
+                    entry_time = position['Entry Time']
+                    if (datetime.now() - entry_time) > timedelta(minutes=self.config['time_based_exit']):
+                        positions_to_close.append(index)
+                        add_log(f"Closing position for {position['Symbol']} due to time-based exit.")
+
+                if positions_to_close:
+                    st.session_state.positions = st.session_state.positions.drop(positions_to_close).reset_index(drop=True)
+
 
             if st.session_state.agent_status != "Running":
                 break
@@ -135,6 +159,8 @@ def start_agent():
         "symbols": [s.strip().upper() for s in st.session_state.symbols.split(',')],
         "initial_balance": st.session_state.initial_balance,
         "risk_per_trade": st.session_state.risk_per_trade,
+        "risk_reward_ratio": st.session_state.risk_reward_ratio,
+        "time_based_exit": st.session_state.time_based_exit,
     }
 
     try:
@@ -156,13 +182,40 @@ st.title("🚀 AionVanguard - Trading Agent Dashboard")
 with st.sidebar:
     st.header("Agent Configuration")
     st.selectbox('Select Broker', ('Alpaca',), key='broker_select', help="Currently only Alpaca is implemented.")
+    # Note on Security: API keys are handled via Streamlit's session state.
+    # In a deployed Streamlit Cloud environment, this state is managed on the server-side
+    # and is not exposed to the client's browser. The connection is secured with HTTPS.
+    # This is a standard and secure way to handle secrets in Streamlit applications.
     st.text_input("Alpaca API Key", type="password", key='api_key')
     st.text_input("Alpaca API Secret", type="password", key='api_secret')
+    st.info("Your API keys are stored securely in the app's memory for this session only and are not saved elsewhere.")
     st.text_input("Symbols (comma-separated)", value="AAPL,TSLA", key='symbols')
 
     st.subheader("Risk Management")
     st.number_input("Initial Account Balance", value=10000.0, step=1000.0, key='initial_balance')
     st.slider("Risk Per Trade (%)", 0.1, 5.0, 1.0, 0.1, key='risk_per_trade')
+    st.number_input("Risk/Reward Ratio (1:X)", min_value=0.1, value=3.0, step=0.1, key='risk_reward_ratio', help="The reward part of the risk/reward ratio. E.g., 3.0 for a 1:3 ratio.")
+
+    st.subheader("Strategy Settings")
+    st.number_input("Time-based Exit (minutes)", min_value=1, value=5, step=1, key='time_based_exit', help="Close position after this many minutes if not closed by SL/TP.")
+
+    st.subheader("Position Size Calculator")
+    try:
+        temp_risk_manager = RiskManager(
+            account_balance=st.session_state.initial_balance,
+            risk_per_trade_percentage=st.session_state.risk_per_trade / 100,
+            daily_risk_limit_percentage=0.05 # This is a placeholder, not used in calculation
+        )
+        entry_price_calc = st.number_input("Hypothetical Entry Price", min_value=0.01, value=100.0, step=1.0, key='entry_price_calc')
+        stop_loss_calc = st.number_input("Hypothetical Stop Loss Price", min_value=0.01, value=98.0, step=1.0, key='stop_loss_calc')
+
+        calculated_size = temp_risk_manager.calculate_position_size(entry_price_calc, stop_loss_calc)
+
+        st.metric("Calculated Position Size (shares)", f"{calculated_size:.2f}")
+        st.caption(f"Based on {st.session_state.risk_per_trade}% risk on an account of ${st.session_state.initial_balance:,.2f}.")
+    except Exception as e:
+        st.error(f"Error in calculator: {e}")
+
 
     st.header("Agent Controls")
     col1, col2 = st.columns(2)
